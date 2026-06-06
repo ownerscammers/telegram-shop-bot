@@ -78,6 +78,7 @@ pending_customer_support = {}  # {customer_id: {'step': 'await_message', 'order_
 pending_assistant = {}
 pending_custom_payment = {}
 pending_customer_replies = {}  # {customer_id: {'order_id': ..., 'step': 'await_reply'}}
+pending_customer_conversation = {}  # {customer_id: {'order_id': ..., 'admin_id': ...}} - customer in active conversation with admin
 _bot_username_cache = None
 
 # Способы оплаты
@@ -236,6 +237,7 @@ def is_user_in_pending_flow(chat_id):
         or pending_checkout.get(chat_id)
         or chat_id in pending_custom_payment
         or chat_id in pending_customer_replies
+        or chat_id in pending_customer_conversation
     )
 
 
@@ -247,6 +249,7 @@ def cancel_pending_flows(chat_id):
     pending_assistant.pop(chat_id, None)
     pending_customer_replies.pop(chat_id, None)
     pending_customer_support.pop(chat_id, None)
+    pending_customer_conversation.pop(chat_id, None)
 
 
 def format_user_display(username, full_name, user_id):
@@ -1413,10 +1416,64 @@ def exit_reply_command(message):
     """Выход из режима ответа заказчику"""
     admin_id = message.from_user.id
     if admin_id in pending_admin_replies:
-        pending_admin_replies.pop(admin_id)
-        bot.send_message(admin_id, '❌ Режим переписки деактивирован.')
+        reply_info = pending_admin_replies.pop(admin_id)
+        customer_id = reply_info.get('customer_id')
+        order_id = reply_info.get('order_id')
+        
+        # Уведомляем клиента что разговор завершен
+        if customer_id and order_id:
+            try:
+                bot.send_message(
+                    customer_id,
+                    f'✅ <b>Разговор завершен</b>\n\n'
+                    f'<b>Заказ:</b> #{order_id}\n\n'
+                    f'Администратор завершил разговор. Если у вас остались вопросы, используйте кнопку 📞 Поддержка.',
+                    reply_markup=main_menu
+                )
+            except:
+                pass
+            
+            # Удаляем покупателя из режима активного диалога
+            pending_customer_conversation.pop(customer_id, None)
+        
+        bot.send_message(admin_id, '✅ Режим переписки деактивирован. Клиент был уведомлен.')
     else:
         bot.send_message(admin_id, 'Вы не в режиме переписки.')
+
+
+@bot.message_handler(commands=['exit_conversation'])
+def exit_conversation_command(message):
+    """Выход покупателя из режима разговора с админом"""
+    customer_id = message.chat.id
+    if customer_id in pending_customer_conversation:
+        conversation = pending_customer_conversation.pop(customer_id)
+        admin_id = conversation.get('admin_id')
+        order_id = conversation.get('order_id')
+        
+        # Уведомляем админа что клиент вышел
+        if admin_id and order_id:
+            try:
+                bot.send_message(
+                    admin_id,
+                    f'⚠️ <b>Покупатель завершил разговор</b>\n\n'
+                    f'<b>Заказ:</b> #{order_id}\n'
+                    f'<b>Покупатель:</b> ID {customer_id}'
+                )
+            except:
+                pass
+        
+        bot.send_message(
+            customer_id,
+            '✅ <b>Вы вышли из разговора с администратором</b>\n\n'
+            'Если вам нужна дополнительная помощь, используйте кнопку 📞 Поддержка.',
+            reply_markup=main_menu
+        )
+    else:
+        bot.send_message(
+            customer_id,
+            'Вы не в режиме разговора с администратором.',
+            reply_markup=main_menu
+        )
 
 
 @bot.message_handler(func=lambda m: m.from_user.id in pending_admin_replies and m.text and pending_admin_replies.get(m.from_user.id, {}).get('step') == 'await_order_id_to_complete')
@@ -1491,9 +1548,16 @@ def admin_message_to_customer(message):
         customer_message = (
             f'📩 <b>Сообщение от администратора</b>\n\n'
             f'<b>Заказ:</b> #{order_id}\n\n'
-            f'<b>Сообщение:</b>\n{escape_html(message.text)}'
+            f'<b>Сообщение:</b>\n{escape_html(message.text)}\n\n'
+            f'💬 <i>Вы можете ответить на это сообщение. Напишите /exit_conversation если хотите завершить разговор.</i>'
         )
         bot.send_message(customer_id, customer_message)
+        
+        # Добавляем покупателя в режим активного диалога
+        pending_customer_conversation[customer_id] = {
+            'order_id': order_id,
+            'admin_id': admin_id
+        }
         
         # Подтверждение админу
         bot.send_message(admin_id, f'✅ Сообщение отправлено клиенту #{customer_id}')
@@ -1501,6 +1565,144 @@ def admin_message_to_customer(message):
     except Exception as e:
         log_debug(f'Error in admin_message_to_customer: {str(e)[:100]}')
         bot.send_message(admin_id, '❌ Ошибка при отправке сообщения. Попробуйте ещё раз.')
+
+
+# ========== ОБРАБОТЧИКИ РАЗГОВОРА МЕЖДУ АДМИНОМ И ПОКУПАТЕЛЕМ ==========
+
+@bot.message_handler(func=lambda m: m.chat.id in pending_customer_conversation and m.text and not m.text.startswith('/'))
+def customer_message_to_admin(message):
+    """Сообщение от покупателя к администратору"""
+    customer_id = message.chat.id
+    
+    if customer_id not in pending_customer_conversation:
+        return
+    
+    conversation = pending_customer_conversation[customer_id]
+    admin_id = conversation['admin_id']
+    order_id = conversation['order_id']
+    
+    try:
+        # Отправляем сообщение админу
+        admin_message = (
+            f'💬 <b>Сообщение от покупателя</b>\n\n'
+            f'<b>Заказ:</b> #{order_id}\n'
+            f'<b>Покупатель:</b> ID {customer_id}\n\n'
+            f'<b>Сообщение:</b>\n{escape_html(message.text)}'
+        )
+        bot.send_message(admin_id, admin_message)
+        
+        # Подтверждение покупателю
+        bot.send_message(customer_id, '✅ Ваше сообщение доставлено администратору')
+        
+    except Exception as e:
+        log_debug(f'Error in customer_message_to_admin: {str(e)[:100]}')
+        bot.send_message(customer_id, '❌ Ошибка при отправке сообщения. Попробуйте ещё раз.')
+
+
+@bot.message_handler(content_types=['photo'], func=lambda m: m.chat.id in pending_customer_conversation)
+def customer_photo_to_admin(message):
+    """Фото от покупателя к администратору"""
+    customer_id = message.chat.id
+    
+    if customer_id not in pending_customer_conversation:
+        return
+    
+    conversation = pending_customer_conversation[customer_id]
+    admin_id = conversation['admin_id']
+    order_id = conversation['order_id']
+    
+    try:
+        # Отправляем фото админу
+        caption = (
+            f'📸 <b>Фото от покупателя</b>\n\n'
+            f'<b>Заказ:</b> #{order_id}\n'
+            f'<b>Покупатель:</b> ID {customer_id}'
+        )
+        if message.caption:
+            caption += f'\n\n<b>Комментарий:</b>\n{escape_html(message.caption)}'
+        
+        bot.send_photo(admin_id, message.photo[-1].file_id, caption=caption)
+        
+        # Подтверждение покупателю
+        bot.send_message(customer_id, '✅ Ваше фото доставлено администратору')
+        
+    except Exception as e:
+        log_debug(f'Error in customer_photo_to_admin: {str(e)[:100]}')
+        bot.send_message(customer_id, '❌ Ошибка при отправке фото. Попробуйте ещё раз.')
+
+
+@bot.message_handler(content_types=['document'], func=lambda m: m.chat.id in pending_customer_conversation)
+def customer_document_to_admin(message):
+    """Документ/файл от покупателя к администратору"""
+    customer_id = message.chat.id
+    
+    if customer_id not in pending_customer_conversation:
+        return
+    
+    conversation = pending_customer_conversation[customer_id]
+    admin_id = conversation['admin_id']
+    order_id = conversation['order_id']
+    
+    try:
+        # Отправляем файл админу
+        caption = (
+            f'📎 <b>Файл от покупателя</b>\n\n'
+            f'<b>Заказ:</b> #{order_id}\n'
+            f'<b>Покупатель:</b> ID {customer_id}\n'
+            f'<b>Файл:</b> {escape_html(message.document.file_name)}'
+        )
+        if message.caption:
+            caption += f'\n\n<b>Комментарий:</b>\n{escape_html(message.caption)}'
+        
+        bot.send_document(admin_id, message.document.file_id, caption=caption)
+        
+        # Подтверждение покупателю
+        bot.send_message(customer_id, '✅ Ваш файл доставлен администратору')
+        
+    except Exception as e:
+        log_debug(f'Error in customer_document_to_admin: {str(e)[:100]}')
+        bot.send_message(customer_id, '❌ Ошибка при отправке файла. Попробуйте ещё раз.')
+
+
+@bot.message_handler(content_types=['photo'], func=lambda m: m.from_user.id in pending_admin_replies and not (m.from_user.id in pending_admin_replies and pending_admin_replies.get(m.from_user.id, {}).get('step') == 'await_order_id_to_complete'))
+def admin_photo_to_customer(message):
+    """Фото от админа к покупателю"""
+    admin_id = message.from_user.id
+    
+    if admin_id not in pending_admin_replies:
+        return
+    
+    reply_info = pending_admin_replies[admin_id]
+    if reply_info.get('step') == 'await_order_id_to_complete':
+        return
+    
+    try:
+        customer_id = reply_info['customer_id']
+        order_id = reply_info['order_id']
+        
+        # Отправляем фото клиенту
+        caption = (
+            f'📸 <b>Фото от администратора</b>\n\n'
+            f'<b>Заказ:</b> #{order_id}'
+        )
+        if message.caption:
+            caption += f'\n\n<b>Комментарий:</b>\n{escape_html(message.caption)}'
+        caption += f'\n\n💬 <i>Вы можете ответить на это сообщение.</i>'
+        
+        bot.send_photo(customer_id, message.photo[-1].file_id, caption=caption)
+        
+        # Добавляем покупателя в режим активного диалога
+        pending_customer_conversation[customer_id] = {
+            'order_id': order_id,
+            'admin_id': admin_id
+        }
+        
+        # Подтверждение админу
+        bot.send_message(admin_id, f'✅ Фото отправлено клиенту #{customer_id}')
+        
+    except Exception as e:
+        log_debug(f'Error in admin_photo_to_customer: {str(e)[:100]}')
+        bot.send_message(admin_id, '❌ Ошибка при отправке фото. Попробуйте ещё раз.')
 
 
 def find_order_by_id(order_id):
@@ -2645,127 +2847,6 @@ def order_info(message):
         reply_markup=main_menu,
     )
 
-
-# ========== ОБРАБОТЧИКИ ПЕРЕПИСКИ АДМИН-ПОКУПАТЕЛЬ ==========
-
-@bot.message_handler(commands=['exit_reply'])
-def exit_reply_command(message):
-    """Выход из режима ответа администратора"""
-    chat_id = message.chat.id
-    if chat_id in pending_admin_replies:
-        pending_admin_replies.pop(chat_id)
-        bot.send_message(chat_id, '✅ Вы вышли из режима переписки.')
-    else:
-        bot.send_message(chat_id, 'Вы не находитесь в режиме переписки.')
-
-
-@bot.message_handler(func=lambda message: message.chat.id in pending_admin_replies and message.text and not message.text.startswith('/'))
-def admin_message_to_customer(message):
-    """Администратор отправляет сообщение покупателю"""
-    admin_id = message.chat.id
-    if admin_id not in pending_admin_replies:
-        return
-    
-    try:
-        reply_data = pending_admin_replies[admin_id]
-        order_id = reply_data['order_id']
-        customer_id = reply_data['customer_id']
-        
-        if not message.text:
-            return
-        
-        admin_msg = message.text.strip()
-        if not admin_msg:
-            return
-        
-        # Сохраняем информацию для ответа покупателя
-        if customer_id not in pending_customer_replies:
-            pending_customer_replies[customer_id] = {}
-        
-        pending_customer_replies[customer_id] = {
-            'order_id': order_id,
-            'admin_id': admin_id,
-            'step': 'await_reply'
-        }
-        
-        # Отправляем сообщение от администратора покупателю
-        customer_text = (
-            f'💬 <b>Сообщение от администратора</b>\n\n'
-            f'<b>Заказ:</b> #{order_id}\n\n'
-            f'{escape_html(admin_msg)}\n\n'
-            f'Можете ответить на это сообщение.'
-        )
-        
-        reply_keyboard = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
-        reply_keyboard.add(KeyboardButton('Главное меню'))
-        
-        bot.send_message(customer_id, customer_text, reply_markup=reply_keyboard)
-        
-        # Подтверждение администратору
-        bot.send_message(
-            admin_id,
-            f'✅ <b>Сообщение отправлено клиенту</b>\n\n'
-            f'Ждём ответа...',
-        )
-        
-    except Exception as e:
-        log_debug(f'Error in admin_message_to_customer: {str(e)[:100]}')
-        bot.send_message(admin_id, '❌ Ошибка при отправке сообщения.')
-
-
-@bot.message_handler(func=lambda message: message.chat.id in pending_customer_replies and pending_customer_replies.get(message.chat.id, {}).get('step') == 'await_reply')
-def customer_reply_to_admin(message):
-    """Покупатель отвечает на сообщение администратора"""
-    customer_id = message.chat.id
-    
-    if not message.text or message.text == 'Главное меню':
-        pending_customer_replies.pop(customer_id, None)
-        bot.send_message(customer_id, 'Главное меню:', reply_markup=main_menu)
-        return
-    
-    try:
-        reply_data = pending_customer_replies.get(customer_id)
-        if not reply_data:
-            return
-        
-        order_id = reply_data['order_id']
-        admin_id = reply_data['admin_id']
-        
-        customer_text = message.text.strip()
-        if not customer_text:
-            return
-        
-        # Отправляем ответ администратору
-        user = message.from_user
-        user_display = f"@{user.username}" if user.username else f"ID {customer_id}"
-        
-        admin_text = (
-            f'💬 <b>Ответ от покупателя</b>\n\n'
-            f'<b>Заказ:</b> #{order_id}\n'
-            f'<b>Покупатель:</b> {escape_html(user_display)}\n\n'
-            f'{escape_html(customer_text)}'
-        )
-        
-        keyboard = InlineKeyboardMarkup()
-        keyboard.add(InlineKeyboardButton(
-            '💬 Ответить', 
-            callback_data=f'admin_reply:{order_id}:{customer_id}'
-        ))
-        
-        bot.send_message(admin_id, admin_text, reply_markup=keyboard)
-        
-        # Подтверждение покупателю
-        pending_customer_replies.pop(customer_id, None)
-        bot.send_message(
-            customer_id,
-            '✅ <b>Ваш ответ отправлен администратору</b>',
-            reply_markup=main_menu,
-        )
-        
-    except Exception as e:
-        log_debug(f'Error in customer_reply_to_admin: {str(e)[:100]}')
-        pending_customer_replies.pop(customer_id, None)
-        bot.send_message(customer_id, '❌ Ошибка при отправке ответа.', reply_markup=main_menu)
 
 
 if __name__ == '__main__':
