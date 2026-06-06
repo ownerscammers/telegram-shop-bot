@@ -1,0 +1,19 @@
+[Unit]
+Description=Twins Shop Telegram Bot
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=youruser
+WorkingDirectory=/home/youruser/КЛИЕНТ
+ExecStart=/home/youruser/КЛИЕНТ/.venv/bin/python /home/youruser/КЛИЕНТ/bot.py
+Restart=always
+RestartSec=5
+EnvironmentFile=/home/youruser/КЛИЕНТ/.env
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
