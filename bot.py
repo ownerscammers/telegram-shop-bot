@@ -130,7 +130,7 @@ products = {
 }
 
 main_menu = ReplyKeyboardMarkup(resize_keyboard=True)
-main_menu.row(KeyboardButton('📦 Заказать товар'), KeyboardButton('� Индивидуальный заказ'))
+main_menu.row(KeyboardButton('📦 Заказать товар'), KeyboardButton('📝 Индивидуальный заказ'))
 main_menu.row(KeyboardButton('📋 История покупок'), KeyboardButton('Аккаунт'))
 main_menu.row(KeyboardButton('Ассистент'), KeyboardButton('О нас'))
 main_menu.row(KeyboardButton('📞 Поддержка'), KeyboardButton('Контакты'))
