@@ -566,7 +566,7 @@ def save_custom_catalog_order(message, info):
             'contact': info.get('contact'),
             'product_photo_id': info.get('size_photo_id'),
             'payment_info': None,
-            'payment_photo_id': None,
+            'payment_photo_id': info.get('payment_photo_id'),
             'created_at': datetime.utcnow().isoformat() + 'Z',
             'status': 'Ожидает ответа администратора',
         }
