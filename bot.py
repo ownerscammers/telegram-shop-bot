@@ -80,6 +80,7 @@ pending_custom_payment = {}
 pending_customer_replies = {}  # {customer_id: {'order_id': ..., 'step': 'await_reply'}}
 pending_customer_conversation = {}  # {customer_id: {'order_id': ..., 'admin_id': ...}} - customer in active conversation with admin
 _bot_username_cache = None
+_last_inline_message_id = {}  # {chat_id: message_id} - отслеживание последнего сообщения с inline-кнопками
 
 # Способы оплаты
 PAYMENT_METHODS = {
@@ -799,10 +800,7 @@ def build_admin_keyboard():
 
 def build_product_actions(item):
     keyboard = InlineKeyboardMarkup()
-    keyboard.add(InlineKeyboardButton('Оплатить сейчас', callback_data=f"paynow:{item['code']}"))
-    keyboard.add(InlineKeyboardButton('Оформить товар', callback_data=f"catalog_order:{item['code']}"))
-    keyboard.add(InlineKeyboardButton('Вернуться в каталог одежды из канала', callback_data='back:catalog'))
-    keyboard.add(InlineKeyboardButton('Главное меню', callback_data='main_menu'))
+    keyboard.add(InlineKeyboardButton('⬅️ Назад', callback_data='back:catalog'))
     return keyboard
 
 
@@ -1168,10 +1166,11 @@ def account_refresh_callback(call):
 @bot.message_handler(func=lambda message: message.text in ('📦 Заказать товар', 'Заказать товар'))
 def show_catalog(message):
     cancel_flow_if_active(message.chat.id)
+    chat_id = message.chat.id
     # Отмечаем, что это каталог товаров
-    pending_product_selection[message.chat.id] = {'flow': 'catalog_selection'}
+    pending_product_selection[chat_id] = {'flow': 'catalog_selection'}
     bot.send_message(
-        message.chat.id,
+        chat_id,
         '📦 <b>Выберите отдел товара:</b>',
         reply_markup=build_category_keyboard(),
     )
@@ -1181,10 +1180,11 @@ def show_catalog(message):
 def show_custom_order(message):
     """Индивидуальный заказ - выбор категории"""
     cancel_flow_if_active(message.chat.id)
+    chat_id = message.chat.id
     # Отмечаем, что это индивидуальный заказ
-    pending_product_selection[message.chat.id] = {'flow': 'custom_selection'}
+    pending_product_selection[chat_id] = {'flow': 'custom_selection'}
     bot.send_message(
-        message.chat.id,
+        chat_id,
         '📝 <b>Выберите категорию товара:</b>',
         reply_markup=build_category_keyboard(),
     )
@@ -1252,25 +1252,17 @@ def support_request(message):
     cancel_flow_if_active(message.chat.id)
     chat_id = message.chat.id
     
-    # Получаем заказы клиента
-    orders = get_order_list_raw()
-    customer_orders = [o for o in orders if o.get('user_id') == chat_id]
+    # Очищаем предыдущие состояния
+    pending_product_selection.pop(chat_id, None)
+    pending_payment_method.pop(chat_id, None)
+    pending_checkout.pop(chat_id, None)
     
-    if customer_orders:
-        orders_text = '\n'.join([f"#{o['order_id']} - {o.get('item_name', 'Товар из фото')}" for o in customer_orders[-5:]])
-        msg_text = (
-            f'<b>📞 Служба поддержки</b>\n\n'
-            f'Ваши последние заказы:\n{orders_text}\n\n'
-            f'Напишите сообщение администратору. '
-            f'Укажите номер заказа, если вопрос касается конкретного заказа.\n\n'
-            f'Например: "<b>#123 Вопрос о размере</b>" или просто сообщение.'
-        )
-    else:
-        msg_text = (
-            f'<b>📞 Служба поддержки</b>\n\n'
-            f'Напишите ваше сообщение администратору. '
-            f'Укажите номер заказа, если вопрос касается конкретного заказа.'
-        )
+    msg_text = (
+        f'<b>📞 Служба поддержки</b>\n\n'
+        f'Напишите ваше сообщение администратору.\n'
+        f'Укажите номер заказа, если вопрос касается конкретного заказа.\n\n'
+        f'<i>Администратор ответит вам в ближайшее время.</i>'
+    )
     
     pending_customer_support[chat_id] = {'step': 'await_message'}
     bot.send_message(chat_id, msg_text)
@@ -1544,14 +1536,17 @@ def admin_message_to_customer(message):
         customer_id = reply_info['customer_id']
         order_id = reply_info['order_id']
         
+        # Создаем клавиатуру с кнопкой завершения
+        keyboard = InlineKeyboardMarkup()
+        keyboard.add(InlineKeyboardButton('🛑 Завершить разговор', callback_data=f'end_conversation_customer:{order_id}:{customer_id}'))
+        
         # Отправляем сообщение клиенту
         customer_message = (
             f'📩 <b>Сообщение от администратора</b>\n\n'
             f'<b>Заказ:</b> #{order_id}\n\n'
-            f'<b>Сообщение:</b>\n{escape_html(message.text)}\n\n'
-            f'💬 <i>Вы можете ответить на это сообщение. Напишите /exit_conversation если хотите завершить разговор.</i>'
+            f'<b>Сообщение:</b>\n{escape_html(message.text)}'
         )
-        bot.send_message(customer_id, customer_message)
+        bot.send_message(customer_id, customer_message, reply_markup=keyboard)
         
         # Добавляем покупателя в режим активного диалога
         pending_customer_conversation[customer_id] = {
@@ -1582,6 +1577,10 @@ def customer_message_to_admin(message):
     order_id = conversation['order_id']
     
     try:
+        # Создаем клавиатуру с кнопкой завершения для админа
+        keyboard = InlineKeyboardMarkup()
+        keyboard.add(InlineKeyboardButton('🛑 Завершить разговор', callback_data=f'end_conversation_admin:{order_id}:{customer_id}'))
+        
         # Отправляем сообщение админу
         admin_message = (
             f'💬 <b>Сообщение от покупателя</b>\n\n'
@@ -1589,7 +1588,7 @@ def customer_message_to_admin(message):
             f'<b>Покупатель:</b> ID {customer_id}\n\n'
             f'<b>Сообщение:</b>\n{escape_html(message.text)}'
         )
-        bot.send_message(admin_id, admin_message)
+        bot.send_message(admin_id, admin_message, reply_markup=keyboard)
         
         # Подтверждение покупателю
         bot.send_message(customer_id, '✅ Ваше сообщение доставлено администратору')
@@ -1612,6 +1611,10 @@ def customer_photo_to_admin(message):
     order_id = conversation['order_id']
     
     try:
+        # Создаем клавиатуру с кнопкой завершения для админа
+        keyboard = InlineKeyboardMarkup()
+        keyboard.add(InlineKeyboardButton('🛑 Завершить разговор', callback_data=f'end_conversation_admin:{order_id}:{customer_id}'))
+        
         # Отправляем фото админу
         caption = (
             f'📸 <b>Фото от покупателя</b>\n\n'
@@ -1621,7 +1624,7 @@ def customer_photo_to_admin(message):
         if message.caption:
             caption += f'\n\n<b>Комментарий:</b>\n{escape_html(message.caption)}'
         
-        bot.send_photo(admin_id, message.photo[-1].file_id, caption=caption)
+        bot.send_photo(admin_id, message.photo[-1].file_id, caption=caption, reply_markup=keyboard)
         
         # Подтверждение покупателю
         bot.send_message(customer_id, '✅ Ваше фото доставлено администратору')
@@ -1644,6 +1647,10 @@ def customer_document_to_admin(message):
     order_id = conversation['order_id']
     
     try:
+        # Создаем клавиатуру с кнопкой завершения для админа
+        keyboard = InlineKeyboardMarkup()
+        keyboard.add(InlineKeyboardButton('🛑 Завершить разговор', callback_data=f'end_conversation_admin:{order_id}:{customer_id}'))
+        
         # Отправляем файл админу
         caption = (
             f'📎 <b>Файл от покупателя</b>\n\n'
@@ -1654,7 +1661,7 @@ def customer_document_to_admin(message):
         if message.caption:
             caption += f'\n\n<b>Комментарий:</b>\n{escape_html(message.caption)}'
         
-        bot.send_document(admin_id, message.document.file_id, caption=caption)
+        bot.send_document(admin_id, message.document.file_id, caption=caption, reply_markup=keyboard)
         
         # Подтверждение покупателю
         bot.send_message(customer_id, '✅ Ваш файл доставлен администратору')
@@ -1680,6 +1687,10 @@ def admin_photo_to_customer(message):
         customer_id = reply_info['customer_id']
         order_id = reply_info['order_id']
         
+        # Создаем клавиатуру с кнопкой завершения
+        keyboard = InlineKeyboardMarkup()
+        keyboard.add(InlineKeyboardButton('🛑 Завершить разговор', callback_data=f'end_conversation_customer:{order_id}:{customer_id}'))
+        
         # Отправляем фото клиенту
         caption = (
             f'📸 <b>Фото от администратора</b>\n\n'
@@ -1687,9 +1698,8 @@ def admin_photo_to_customer(message):
         )
         if message.caption:
             caption += f'\n\n<b>Комментарий:</b>\n{escape_html(message.caption)}'
-        caption += f'\n\n💬 <i>Вы можете ответить на это сообщение.</i>'
         
-        bot.send_photo(customer_id, message.photo[-1].file_id, caption=caption)
+        bot.send_photo(customer_id, message.photo[-1].file_id, caption=caption, reply_markup=keyboard)
         
         # Добавляем покупателя в режим активного диалога
         pending_customer_conversation[customer_id] = {
@@ -2104,6 +2114,117 @@ def admin_callback_handler(call):
         clear_orders()
         bot.answer_callback_query(call.id, 'Все заказы очищены.')
         bot.send_message(call.from_user.id, 'Заказы успешно удалены.')
+
+
+# ========== ОБРАБОТЧИКИ ЗАВЕРШЕНИЯ РАЗГОВОРА ==========
+
+@bot.callback_query_handler(func=lambda call: call.data and call.data.startswith('end_conversation_customer:'))
+def end_conversation_customer_handler(call):
+    """Покупатель завершает разговор с админом"""
+    try:
+        parts = call.data.split(':')
+        if len(parts) != 3:
+            bot.answer_callback_query(call.id, 'Ошибка данных.')
+            return
+        
+        order_id = parts[1]
+        customer_id = int(parts[2])
+        
+        if call.from_user.id != customer_id:
+            bot.answer_callback_query(call.id, 'У вас нет прав завершать этот разговор.')
+            return
+        
+        # Получаем информацию о разговоре
+        conversation = pending_customer_conversation.get(customer_id)
+        if not conversation:
+            bot.answer_callback_query(call.id, 'Разговор уже завершен.')
+            return
+        
+        admin_id = conversation.get('admin_id')
+        
+        # Уведомляем админа
+        if admin_id:
+            try:
+                bot.send_message(
+                    admin_id,
+                    f'⚠️ <b>Покупатель завершил разговор</b>\n\n'
+                    f'<b>Заказ:</b> #{order_id}\n'
+                    f'<b>Покупатель:</b> ID {customer_id}'
+                )
+            except:
+                pass
+        
+        # Удаляем из режима разговора
+        pending_customer_conversation.pop(customer_id, None)
+        
+        # Отвечаем покупателю
+        bot.answer_callback_query(call.id, '✅ Разговор завершен')
+        bot.send_message(
+            customer_id,
+            '✅ <b>Разговор завершен</b>\n\n'
+            'Если у вас остались вопросы, используйте кнопку 📞 Поддержка.',
+            reply_markup=main_menu
+        )
+        
+    except Exception as e:
+        log_debug(f'Error in end_conversation_customer_handler: {str(e)[:100]}')
+        bot.answer_callback_query(call.id, '❌ Ошибка при завершении разговора.')
+
+
+@bot.callback_query_handler(func=lambda call: call.data and call.data.startswith('end_conversation_admin:'))
+def end_conversation_admin_handler(call):
+    """Администратор завершает разговор с покупателем"""
+    if not is_admin(call.from_user.id):
+        bot.answer_callback_query(call.id, '❌ Нет доступа.')
+        return
+    
+    try:
+        parts = call.data.split(':')
+        if len(parts) != 3:
+            bot.answer_callback_query(call.id, 'Ошибка данных.')
+            return
+        
+        order_id = parts[1]
+        customer_id = int(parts[2])
+        
+        # Проверяем что админ отвечал этому клиенту
+        conversation = pending_customer_conversation.get(customer_id)
+        if not conversation or conversation.get('admin_id') != call.from_user.id:
+            bot.answer_callback_query(call.id, 'Вы не ведете разговор с этим клиентом.')
+            return
+        
+        # Уведомляем клиента
+        try:
+            bot.send_message(
+                customer_id,
+                f'✅ <b>Администратор завершил разговор</b>\n\n'
+                f'<b>Заказ:</b> #{order_id}\n\n'
+                f'Администратор завершил разговор. Если у вас остались вопросы, используйте кнопку 📞 Поддержка.',
+                reply_markup=main_menu
+            )
+        except:
+            pass
+        
+        # Удаляем из режима разговора
+        pending_customer_conversation.pop(customer_id, None)
+        
+        # Удаляем админа из режима ответа если он там был
+        admin_replies = pending_admin_replies.get(call.from_user.id)
+        if admin_replies and admin_replies.get('customer_id') == customer_id:
+            pending_admin_replies.pop(call.from_user.id, None)
+        
+        # Отвечаем админу
+        bot.answer_callback_query(call.id, f'✅ Разговор с покупателем #{customer_id} завершен')
+        bot.send_message(
+            call.from_user.id,
+            f'✅ <b>Разговор завершен</b>\n\n'
+            f'<b>Заказ:</b> #{order_id}\n'
+            f'<b>Покупатель:</b> ID {customer_id}'
+        )
+        
+    except Exception as e:
+        log_debug(f'Error in end_conversation_admin_handler: {str(e)[:100]}')
+        bot.answer_callback_query(call.id, '❌ Ошибка при завершении разговора.')
 
 
 # ========== ОБРАБОТЧИКИ ПОДТВЕРЖДЕНИЯ ПЛАТЕЖА АДМИНОМ ==========
@@ -2583,8 +2704,6 @@ def category_handler(call):
         bot.answer_callback_query(call.id, 'Категория не найдена.')
         return
     
-    bot.answer_callback_query(call.id)
-    
     chat_id = call.from_user.id
     flow = pending_product_selection.get(chat_id, {}).get('flow', 'custom_selection')
     
@@ -2603,11 +2722,19 @@ def category_handler(call):
         'accessories': 'Аксессуары',
     }.get(category, category)
     
-    bot.send_message(
-        chat_id,
+    msg_text = (
         f'📸 <b>Отправьте фото {category_name}</b>\n\n'
-        f'Пожалуйста, отправьте фото товара, который вы хотите заказать.',
+        f'Пожалуйста, отправьте фото товара, который вы хотите заказать.'
     )
+    
+    # Редактируем предыдущее сообщение вместо создания нового
+    try:
+        bot.edit_message_text(msg_text, chat_id, call.message.message_id)
+        bot.answer_callback_query(call.id)
+    except:
+        # Если редактирование не удалось, отправляем новое сообщение
+        bot.answer_callback_query(call.id)
+        bot.send_message(chat_id, msg_text)
 
 
 
@@ -2726,9 +2853,10 @@ def pending_payment_handler(message):
             f'Товар: {item["name"]}\n'
             f'Сумма: {item["price"]} ₽\n'
             f'Способ оплаты: По карте\n\n'
-            f'Администратор проверит чек и подтвердит ваш заказ в течение 2 часов. 📦',
+            f'Администратор проверит чек и подтвердит ваш заказ в течение 2 часов. 📦\n\n'
+            f'Выберите категорию одежды:',
+            reply_markup=build_category_keyboard(),
         )
-        bot.send_message(message.chat.id, 'Выберите категорию одежды:', reply_markup=build_category_keyboard())
         return
 
     if method in ['transfer', 'cash'] and info['step'] == 'await_contact':
@@ -2763,9 +2891,10 @@ def pending_payment_handler(message):
                 f'Сумма: {item["price"]} ₽\n'
                 f'Способ оплаты: При получении\n'
                 f'Адрес: {info["contact"]}\n\n'
-                f'Наш курьер вскоре свяжется с вами для подтверждения доставки. 🚚',
+                f'Наш курьер вскоре свяжется с вами для подтверждения доставки. 🚚\n\n'
+                f'Выберите категорию одежды:',
+                reply_markup=build_category_keyboard(),
             )
-            bot.send_message(message.chat.id, 'Выберите категорию одежды:', reply_markup=build_category_keyboard())
             return
     
     if method == 'transfer' and info['step'] == 'await_screenshot':
@@ -2792,15 +2921,30 @@ def pending_payment_handler(message):
             f'Товар: {item["name"]}\n'
             f'Сумма: {item["price"]} ₽\n'
             f'Способ оплаты: Банковский перевод\n\n'
-            f'Мы проверим платеж и отправим товар вам в течение 24 часов. 📦',
+            f'Мы проверим платеж и отправим товар вам в течение 24 часов. 📦\n\n'
+            f'Выберите категорию одежды:',
+            reply_markup=build_category_keyboard(),
         )
-        bot.send_message(message.chat.id, 'Выберите категорию одежды:', reply_markup=build_category_keyboard())
 
 
 @bot.callback_query_handler(func=lambda call: call.data == 'back:catalog')
 def back_to_catalog(call):
-    bot.answer_callback_query(call.id)
-    bot.send_message(call.from_user.id, 'Выберите категорию одежды:', reply_markup=build_category_keyboard())
+    chat_id = call.from_user.id
+    # Очищаем состояние заказа
+    pending_product_selection.pop(chat_id, None)
+    pending_payment_method.pop(chat_id, None)
+    pending_checkout.pop(chat_id, None)
+    pending_custom_payment.pop(chat_id, None)
+    
+    msg_text = 'Выберите категорию одежды:'
+    
+    # Редактируем предыдущее сообщение
+    try:
+        bot.edit_message_text(msg_text, chat_id, call.message.message_id, reply_markup=build_category_keyboard())
+        bot.answer_callback_query(call.id)
+    except:
+        bot.answer_callback_query(call.id)
+        bot.send_message(chat_id, msg_text, reply_markup=build_category_keyboard())
 
 
 @bot.message_handler(func=lambda message: pending_checkout.get(message.chat.id, False))
