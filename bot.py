@@ -91,8 +91,8 @@ PAYMENT_METHODS = {
 
 # Реквизиты для оплаты по карте
 CARD_PAYMENT = {
-    'card_number': '5614681259412991',
-    'owner_name': 'Мирсобитов Сарвар',
+    'card_number': '4916990338195511',
+    'owner_name': 'Бахтияров Имрон',
 }
 
 
